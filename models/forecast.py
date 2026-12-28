@@ -1,7 +1,7 @@
-"""Forecast and Verify architectures and core path-risk primitives for FPV.
+"""Forecast architecture and core path-risk primitives for Joint FPV.
 
-Matches Appendix A (Tables 1-2) of Forecast-Path Verification (FPV) and keeps full
-``state_dict`` compatibility with the research training/inference codebase.
+Matches Appendix A (Table 1) of Forecast-Path Verification (FPV) and keeps
+full ``state_dict`` compatibility with released Joint FPV checkpoints.
 """
 
 from __future__ import annotations
@@ -60,11 +60,11 @@ class _RouteConditionedActionHead(nn.Module):
 
 
 class ParallelPathTransformer(nn.Module):
-    """Forecast branch: parallel suffix predictor with causal latent rollout.
+    """Shared Forecast backbone: parallel suffix predictor with causal latent rollout.
 
     Default paper presets (see ``build_forecast``):
-      - Head Forecast (i < floor(R/2)): d_model=128, num_layers=2, nhead=4, dropout=0.1
-      - Tail Forecast (i >= floor(R/2)): d_model=96, num_layers=1, nhead=4, dropout=0.1
+      - Head branch (i < floor(R/2)): d_model=128, num_layers=2, nhead=4, dropout=0.1
+      - Tail branch (i >= floor(R/2)): d_model=96, num_layers=1, nhead=4, dropout=0.1
     """
 
     protocol = "parallel_suffix"
@@ -242,33 +242,6 @@ class ParallelPathTransformer(nn.Module):
         return PathModelOutput(logits, valid_mask, source_context, projected)
 
 
-def calibrated_logits(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
-    """Scale Forecast logits by per-horizon temperatures (preserving action sign)."""
-    temps = temperatures[: logits.size(1)].to(device=logits.device, dtype=torch.float32)
-    return logits.float() / temps
-
-
-def prefix_any_error_targets(
-    predicted_actions: torch.Tensor,
-    native_actions: torch.Tensor,
-    valid_mask: torch.Tensor,
-    *,
-    exclude_source: bool = True,
-) -> torch.Tensor:
-    """Label whether each prefix length contains any ACTIVE/SKIP mismatch.
-
-    When ``exclude_source=True``, position 0 (the current frontier executed
-    natively) is excluded from error accumulation.
-    """
-    if predicted_actions.shape != native_actions.shape or predicted_actions.shape != valid_mask.shape:
-        raise ValueError("path tensors must have the same shape")
-    mismatch = (predicted_actions != native_actions) & valid_mask
-    if exclude_source:
-        mismatch = mismatch.clone()
-        mismatch[:, 0] = False
-    return (mismatch.to(torch.int64).cumsum(dim=1) > 0).to(torch.float32) * valid_mask
-
-
 def choose_prefix_length(
     prefix_risk: torch.Tensor,
     valid_mask: torch.Tensor,
@@ -306,164 +279,6 @@ def mask_hidden_features(
     return torch.cat((F.dropout(x[:, :-1], p=dropout_p), x[:, -1:]), dim=1)
 
 
-@dataclass(frozen=True)
-class PrefixRiskConfig:
-    """Configuration for the Verify (Prefix Risk) Transformer (Table 2)."""
-
-    input_dim: int
-    num_route_layers: int
-    max_horizon: int
-    d_model: int = 64
-    nhead: int = 4
-    num_layers: int = 1
-    dropout: float = 0.2
-    use_predictor_context: bool = False
-    risk_target: str = "prefix_any_error"
-    use_action_confidence: bool = True
-    exclude_source_action: bool = True
-    prefix_temperatures: tuple[float, ...] = ()
-
-
-class PrefixConfidenceProjection(nn.Linear):
-    """Project cumulative predicted-action surprisal, excluding the known source."""
-
-    def __init__(self, temperatures, d_model: int) -> None:
-        super().__init__(1, d_model)
-        t = torch.tensor(temperatures, dtype=torch.float32)
-        if t.ndim != 1 or not torch.isfinite(t).all() or (t <= 0).any():
-            raise ValueError("temperatures must be finite and strictly positive")
-        self.register_buffer("temperatures", t, persistent=False)
-
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        z = calibrated_logits(inputs.squeeze(-1), self.temperatures)
-        costs = F.softplus(-z[:, 1:].abs())
-        prefix = F.pad(costs.cumsum(dim=1), (1, 0))
-        return super().forward(prefix.to(inputs.dtype).unsqueeze(-1))
-
-
-class PrefixRiskTransformer(nn.Module):
-    """Verify module: predicts prefix any-error logits for a frozen Forecast path."""
-
-    def __init__(self, config: PrefixRiskConfig) -> None:
-        super().__init__()
-        if config.d_model % config.nhead:
-            raise ValueError("d_model must be divisible by nhead")
-        if config.risk_target not in {"first_error_hazard", "action_error", "prefix_any_error"}:
-            raise ValueError(
-                "risk_target must be 'first_error_hazard', 'action_error', or 'prefix_any_error'"
-            )
-        self.config = config
-        self.protocol = "prefix_risk" if config.max_horizon > 1 else "single_step_risk"
-
-        self.source_norm = nn.LayerNorm(config.input_dim)
-        self.source_projection = nn.Sequential(
-            nn.Linear(config.input_dim, config.d_model),
-            nn.GELU(),
-            nn.Dropout(config.dropout),
-        )
-        self.route_embedding = nn.Embedding(config.num_route_layers, config.d_model)
-        self.action_embedding = nn.Embedding(2, config.d_model)
-        self.relative_embedding = nn.Embedding(config.max_horizon, config.d_model)
-        self.frontier_embedding = nn.Embedding(config.num_route_layers, config.d_model)
-
-        self.predictor_context_projection = (
-            nn.Sequential(
-                nn.LayerNorm(config.d_model),
-                nn.Linear(config.d_model, config.d_model),
-            )
-            if config.use_predictor_context
-            else None
-        )
-        self.action_confidence_projection = (
-            nn.Linear(1, config.d_model)
-            if config.use_action_confidence
-            else None
-        )
-        if config.prefix_temperatures:
-            if (
-                not config.use_action_confidence
-                or not config.exclude_source_action
-                or len(config.prefix_temperatures) != config.max_horizon
-            ):
-                raise ValueError(
-                    "prefix_temperatures requires use_action_confidence=True, "
-                    "exclude_source_action=True, and len == max_horizon"
-                )
-            self.action_confidence_projection = PrefixConfidenceProjection(
-                config.prefix_temperatures, config.d_model
-            )
-
-        layer = nn.TransformerEncoderLayer(
-            d_model=config.d_model,
-            nhead=config.nhead,
-            dim_feedforward=config.d_model * 2,
-            dropout=config.dropout,
-            batch_first=True,
-            activation="gelu",
-        )
-        self.encoder = nn.TransformerEncoder(layer, num_layers=config.num_layers)
-        self.encoder.enable_nested_tensor = False
-        self.encoder.use_nested_tensor = False
-        self.encoder.mask_check = False
-
-        self.hazard_head = nn.Sequential(
-            nn.LayerNorm(config.d_model),
-            nn.Linear(config.d_model, config.d_model // 2),
-            nn.GELU(),
-            nn.Linear(config.d_model // 2, 1),
-        )
-
-    def forward(
-        self,
-        source_feature: torch.Tensor,
-        predicted_actions: torch.Tensor,
-        route_positions: torch.Tensor,
-        frontier_route_index: torch.Tensor,
-        valid_mask: torch.Tensor,
-        predictor_context: torch.Tensor | None = None,
-        predicted_logits: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if predicted_actions.shape != route_positions.shape or predicted_actions.shape != valid_mask.shape:
-            raise ValueError("predicted_actions, route_positions, and valid_mask must match")
-        if predicted_actions.ndim != 2 or predicted_actions.shape[1] != self.config.max_horizon:
-            raise ValueError("path inputs must be [B, max_horizon]")
-        if frontier_route_index.ndim == 0:
-            frontier_route_index = frontier_route_index.expand(source_feature.shape[0])
-        if frontier_route_index.shape != (source_feature.shape[0],):
-            raise ValueError("frontier_route_index must be scalar or [B]")
-        if predictor_context is not None:
-            if self.predictor_context_projection is None:
-                raise ValueError("predictor_context is not enabled for this Verify model")
-            if predictor_context.shape != (source_feature.shape[0], self.config.d_model):
-                raise ValueError("predictor_context must be [B, d_model]")
-        if predicted_logits is not None:
-            if self.action_confidence_projection is None:
-                raise ValueError("predicted_logits are not enabled for this Verify model")
-            if predicted_logits.shape != predicted_actions.shape:
-                raise ValueError("predicted_logits must match predicted_actions")
-
-        safe_route = route_positions.to(torch.long).clamp_min(0)
-        actions = predicted_actions.to(torch.long).clamp(0, 1)
-        relative = torch.arange(self.config.max_horizon, device=source_feature.device).unsqueeze(0)
-        context = self.source_projection(self.source_norm(source_feature))
-        context = context + self.frontier_embedding(frontier_route_index.to(torch.long))
-        if predictor_context is not None:
-            context = context + self.predictor_context_projection(predictor_context.detach())
-        tokens = (
-            self.route_embedding(safe_route)
-            + self.action_embedding(actions)
-            + self.relative_embedding(relative)
-            + context.unsqueeze(1)
-        )
-        if predicted_logits is not None:
-            tokens = tokens + self.action_confidence_projection(
-                predicted_logits.to(tokens.dtype).unsqueeze(-1)
-            )
-        tokens = tokens.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
-        encoded = self.encoder(tokens, src_key_padding_mask=~valid_mask)
-        return self.hazard_head(encoded).squeeze(-1)
-
-
 def build_forecast(
     input_dim: int,
     num_route_layers: int,
@@ -484,27 +299,3 @@ def build_forecast(
         max_horizon=overrides.pop("max_horizon", num_route_layers),
         **{k: v for k, v in cfg.items() if k != "max_horizon"},
     )
-
-
-def build_verify(
-    input_dim: int,
-    num_route_layers: int,
-    prefix_temperatures: tuple[float, ...] = (),
-    **overrides,
-) -> PrefixRiskTransformer:
-    """Instantiate a Verify model with paper Table 2 defaults."""
-    cfg = dict(
-        input_dim=input_dim,
-        num_route_layers=num_route_layers,
-        max_horizon=num_route_layers,
-        d_model=64,
-        nhead=4,
-        num_layers=1,
-        dropout=0.2,
-        risk_target="prefix_any_error",
-        use_action_confidence=True,
-        exclude_source_action=True,
-        prefix_temperatures=tuple(float(t) for t in prefix_temperatures),
-    )
-    cfg.update(overrides)
-    return PrefixRiskTransformer(PrefixRiskConfig(**cfg))

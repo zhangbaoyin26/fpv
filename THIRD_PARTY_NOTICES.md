@@ -2,16 +2,16 @@
 
 ## FPV Implementation
 
-This project includes the FPV models and inference service in `fpv/`, data preparation and trace collection, the Forecast and joint FPV training scripts, the evaluation scripts and tests.
+This release contains the Joint FPV model architectures (`models/`), dataset preparation and trace collection (`datasets/`), and Joint FPV training scripts (`train/`).
 
 ## Upstream Router-Tuning
 
-The dynamic-depth patching and router-checkpoint loading contract in `fpv/backbone.py` inherits from and adapts **Router-Tuning**:
+`third_party/Router-Tuning-Mixture-of-Depths` is linked as a **git submodule** pointing to the upstream repository (not vendored into FPV's source files). The dynamic-depth patching and router-checkpoint loading contract in `models/backbone.py` adapts the same **Router-Tuning** interface:
 
 - Paper: *Router-Tuning: A Simple and Effective Approach for Enabling Dynamic-Depth in Transformers*, Shwai He, Tao Ge, Guoheng Sun, Bowei Tian, Xiaoyang Wang, Dong Yu (EMNLP 2025 / arXiv:2410.13184)
 - Upstream repository: https://github.com/CASE-Lab-UMD/Router-Tuning-Mixture-of-Depths
 
-Users who wish to invoke an unmodified upstream checkout directly can pass `--router-tuning-repo /path/to/Router-Tuning-Mixture-of-Depths` or set `ROUTERTUNING_REPO`. Please check upstream repository terms before redistributing derived weights or adapted code.
+Users who wish to invoke an upstream checkout directly can pass `--router-tuning-repo third_party/Router-Tuning-Mixture-of-Depths` or set `ROUTERTUNING_REPO`. Please check upstream repository terms before redistributing derived weights or adapted code.
 
 ## Pretrained Backbones & Datasets
 

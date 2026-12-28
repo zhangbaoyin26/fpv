@@ -1,22 +1,41 @@
-"""Fine-tune Head and Tail Forecast and both Verify readouts in one FPV model."""
+#!/usr/bin/env python3
+"""Jointly fine-tune Head and Tail Forecast and Verify readouts in one FPV model."""
 from __future__ import annotations
 
 import argparse
 import copy
 import hashlib
 import json
+import random
+import sys
 from pathlib import Path
 
 import torch
 
-from fpv.calibration import fit_temperatures
-from fpv.joint import BRANCHES, FORMAT, JointFPV, forecast_from_config, joint_objective
-from fpv.models import mask_hidden_features
-from fpv.trace import PathTraceBatch, concat_traces
-from train_forecast import seed_everything
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from datasets.trace import PathTraceBatch, concat_traces
+from models.forecast import mask_hidden_features
+from models.joint_fpv import (
+    BRANCHES,
+    FORMAT,
+    JointFPV,
+    fit_temperatures,
+    forecast_from_config,
+    joint_objective,
+)
 
 
-def branch_data(trace, device):
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def branch_data(trace: PathTraceBatch, device: torch.device):
     """Keep only starts with a future action. Column zero is input, never a label."""
     n = len(trace.route_layers)
     f = trace.frontier_route_index
@@ -24,25 +43,36 @@ def branch_data(trace, device):
     data = {}
     for name in BRANCHES:
         rows = (f < n - 1) & ((f < n // 2) == (name == "head"))
-        data[name] = tuple(x[rows].to(device) for x in (
-            trace.source_feature, trace.route_positions, h, trace.native_actions[:, 1:]))
+        data[name] = tuple(
+            x[rows].to(device)
+            for x in (
+                trace.source_feature,
+                trace.route_positions,
+                h,
+                trace.native_actions[:, 1:],
+            )
+        )
     return data
 
 
 @torch.no_grad()
-def fit_branch(model, batch, device):
+def fit_branch(model, batch, device: torch.device):
     """Fit the three fixed distance temperatures on this branch's validation starts."""
     x, r, h, y = batch
     scorer = model.to(device).eval()
     # Score in inference precision without rounding the initialization used for training.
     if device.type == "cuda":
         scorer = copy.deepcopy(model).bfloat16()
-    z = torch.cat([scorer(a.to(next(scorer.parameters()).dtype), b, c).logits.float()
-                   for a, b, c in zip(x.split(512), r.split(512), h.split(512))])
+    z = torch.cat(
+        [
+            scorer(a.to(next(scorer.parameters()).dtype), b, c).logits.float()
+            for a, b, c in zip(x.split(512), r.split(512), h.split(512))
+        ]
+    )
     return fit_temperatures(z, torch.nn.functional.pad(y, (1, 0)), r >= 0)
 
 
-def initialize(paths, val, layers, device, temperatures=None):
+def initialize(paths, val, layers, device: torch.device, temperatures=None):
     forecasts, architectures, parents = {}, {}, {}
     temps = {}
     for b in BRANCHES:
@@ -66,16 +96,18 @@ def gradient_norms(net, losses):
     norms = {}
     for name, branch in net.branches.items():
         f = branch.forecast
-        targets = {"encoder": f.latent_rollout.layers[0].linear1.weight,
-                   "projection": f.action_head.projection[1].weight}
+        targets = {
+            "encoder": f.latent_rollout.layers[0].linear1.weight,
+            "projection": f.action_head.projection[1].weight,
+        }
         for layer, weight in targets.items():
             for term in ("forecast", "verify", "utility"):
-                grad, = torch.autograd.grad(losses[term], weight, retain_graph=True)
+                (grad,) = torch.autograd.grad(losses[term], weight, retain_graph=True)
                 norms[f"{name}_{layer}_{term}"] = float(grad.norm())
     return norms
 
 
-def run_epoch(net, data, batch_size, optimizer=None, gradient_path=None):
+def run_epoch(net, data, batch_size: int, optimizer=None, gradient_path: Path | None = None):
     training = optimizer is not None
     net.train(training)
     device = next(net.parameters()).device
@@ -88,7 +120,7 @@ def run_epoch(net, data, batch_size, optimizer=None, gradient_path=None):
         for offset in range(0, max(map(len, order.values())), batch_size):
             inputs, labels = {}, []
             for b, (x, routes, remaining, y) in data.items():
-                ids = order[b][offset:offset + batch_size]
+                ids = order[b][offset : offset + batch_size]
                 if len(ids):
                     source = x[ids].float()
                     if training:
@@ -114,7 +146,7 @@ def run_epoch(net, data, batch_size, optimizer=None, gradient_path=None):
     return {k: float(v / count) for k, v in sums.items()}
 
 
-def train(args):
+def train(args: argparse.Namespace) -> None:
     device = torch.device(args.device)
     seed_everything(args.seed)
     out = args.output_dir
@@ -129,8 +161,10 @@ def train(args):
     torch.backends.mha.set_fastpath_enabled(False)
     shared = [p for b in net.branches.values() for p in b.forecast.parameters()]
     readouts = [p for b in net.branches.values() for p in b.verify.parameters()]
-    optimizer = torch.optim.AdamW([{"params": shared, "lr": args.lr},
-                                   {"params": readouts, "lr": args.verify_lr}], weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(
+        [{"params": shared, "lr": args.lr}, {"params": readouts, "lr": args.verify_lr}],
+        weight_decay=1e-4,
+    )
     scales = json.loads(args.action_scales.read_text())
     train_trace = concat_traces([PathTraceBatch.load(p) for p in args.train_trace])
     if train_trace.route_layers != layers or len(scales) != len(layers):
@@ -143,6 +177,7 @@ def train(args):
     del train_trace
     history = [{"epoch": 0, "val": run_epoch(net, val, args.batch_size)}]
     best = float("inf")
+    selected = 0
     for epoch in range(1, args.epochs + 1):
         gradient_path = out / "gradients.json" if epoch == 1 else None
         training = run_epoch(net, data, args.batch_size, optimizer, gradient_path)
@@ -151,17 +186,30 @@ def train(args):
         if metrics["total"] < best:
             best = metrics["total"]
             selected = epoch
-            torch.save(dict(format=FORMAT, model=validation.model_id, epoch=epoch,
-                            architectures=architectures, parents=parents, route_layers=list(layers),
-                            source_action_scales=scales, thresholds={}, state_dict=net.state_dict()),
-                       out / "selected.pt")
-        print(f"{epoch:02d}  train {training['total']:.6f}  val {metrics['total']:.6f}  "
-              f"action {metrics['forecast']:.6f}  prefix {metrics['verify']:.6f}", flush=True)
+            torch.save(
+                dict(
+                    format=FORMAT,
+                    model=validation.model_id,
+                    epoch=epoch,
+                    architectures=architectures,
+                    parents=parents,
+                    route_layers=list(layers),
+                    source_action_scales=scales,
+                    thresholds={},
+                    state_dict=net.state_dict(),
+                ),
+                out / "selected.pt",
+            )
+        print(
+            f"{epoch:02d}  train {training['total']:.6f}  val {metrics['total']:.6f}  "
+            f"action {metrics['forecast']:.6f}  prefix {metrics['verify']:.6f}",
+            flush=True,
+        )
         (out / "history.json").write_text(json.dumps(history, indent=2, allow_nan=False) + "\n")
     print(f"Selected epoch {selected}, joint validation loss {best:.6f}")
 
 
-def main():
+def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--head", type=Path, required=True)
     p.add_argument("--tail", type=Path, required=True)

@@ -18,6 +18,8 @@ Every prompt dataset follows upstream Router-Tuning's JSONL format (`messages`, 
 }
 ```
 
+A tiny 16-row synthetic example file (`sample_prompts.jsonl`) is included for offline testing and pipeline smoke checks.
+
 ## 2. Upstream Instruction Pool
 
 The paper's experiments draw disjoint prompt subsets from a five-source instruction pool prepared with upstream [Router-Tuning](https://github.com/CASE-Lab-UMD/Router-Tuning-Mixture-of-Depths) (`entrypoints/data/reformat_datasets.py` and `entrypoints/data/mix_datasets.py`):
@@ -58,20 +60,20 @@ This produces `splits.json`, `manifest.json`, and (with `--write-jsonl`) one `<s
 
 ## 5. Collecting Suffix Traces
 
-Use `collect_traces.py` (from the code directory) to run Native prefill + warm-up + decode on each split, cycling context lengths `[512, 2048, 8192, 12288]`:
+Use `datasets/collect_traces.py` (from the code directory) to run Native prefill + warm-up + decode on each split, cycling context lengths `[512, 2048, 8192, 12288]`:
 
 ```bash
-python collect_traces.py \
+python datasets/collect_traces.py \
   --base-model Qwen/Qwen3-0.6B-Base \
   --router-checkpoint path/to/router_ckpt \
   --prompts datasets/prepared/splits.json \
-  --splits train,risk_native,val,calibration,test \
+  --splits train,risk_native,val \
   --output-dir traces/qwen3-0p6b-base
 ```
 
 By default (`--action-scales auto`), per-frontier scaling factors for the known current native action bit (`{-1, +1}`) are computed from the first split (`train`) and reused identically across all remaining splits (`action_scales.json`).
 
 
-The joint run uses 320 prompts for Forecast initialization, then combines them with 64 additional native prompts for fine-tuning. The 32 validation prompts serve both temperature fitting and checkpoint selection. Calibration and test use independent 256-prompt splits.
+The joint run uses 320 prompts for Forecast initialization, then combines them with 64 additional native prompts for fine-tuning. The 32 validation prompts serve both temperature fitting and checkpoint selection. Calibration and test use independent 256-prompt splits. The 16 synthetic examples are only enough for a reduced split. Pass smaller counts when trying the split script on them.
 
 The collector assigns each decode step a sample ID of `100000 * prompt_index + step`. Keep that convention for custom traces so that calibration resamples whole prompts. Prompt indices are local to a split. The companion `.meta.json` files map indices to prompt hashes.

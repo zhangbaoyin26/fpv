@@ -1,0 +1,18 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# OS / editor noise
+.DS_Store
+
+# Generated datasets, traces, and checkpoints
+datasets/prepared/
+traces/
+init/
+run/
+checkpoints/
+*.pt
+*.pth
+*.safetensors

@@ -24,8 +24,7 @@ from typing import Any, Callable, Optional, Sequence
 import torch
 from torch import nn
 
-from .inference import FPVInferenceService
-from .trace import PathTraceBatch, build_suffix_trace, concat_traces
+from datasets.trace import PathTraceBatch, build_suffix_trace, concat_traces
 
 _ROUTER_CONFIG_KEYS = ("is_mod", "granularity", "gradient_scale", "mod_capacity", "threshold")
 _TARGET_BY_GRANULARITY = {
@@ -264,28 +263,12 @@ def _patched_decoder_layer_forward(
     attn_inputs = self.input_layernorm(hidden_states)
 
     routing_mask: Optional[torch.Tensor] = None
-    override_action: Optional[int] = None
     if self.is_mod:
-        route_fn = getattr(self, "_fpv_route_fn", None)
-        if (
-            route_fn is not None
-            and not self.training
-            and not torch.is_grad_enabled()
-            and self.route_target == "attn"
-            and self.route_level == "sequence"
-            and hidden_states.shape[0] == 1
-            and hidden_states.shape[1] == 1
-        ):
-            override_action = route_fn(self, hidden_states, attn_inputs)
-
-        if override_action is not None:
-            routing_mask = attn_inputs.new_full((1, 1, 1), float(int(override_action)))
-        else:
-            routing_mask, mod_capacity, mod_loss = _compute_routing_state(
-                self, attn_inputs, training=self.training
-            )
-            self._last_mod_capacity = mod_capacity
-            self._last_mod_loss = mod_loss
+        routing_mask, mod_capacity, mod_loss = _compute_routing_state(
+            self, attn_inputs, training=self.training
+        )
+        self._last_mod_capacity = mod_capacity
+        self._last_mod_loss = mod_loss
 
     extra_attn_kwargs = dict(kwargs)
     if cache_position is not None:
@@ -368,8 +351,6 @@ def _patch_single_layer(layer: nn.Module, config: Any, layer_idx: int) -> None:
     layer.is_mod = bool(config.is_mod[layer_idx])
     layer.granularity = getattr(config, "granularity", "attn_sequence")
     layer.route_target, layer.route_level = _parse_granularity(layer.granularity)
-    layer._fpv_route_fn = None
-    layer._fpv_route_supported = True
 
     if layer.is_mod and not hasattr(layer, "router"):
         layer.router = nn.Linear(config.hidden_size, 1, bias=False)
@@ -422,6 +403,22 @@ def _patched_model_forward(self: nn.Module, *args: Any, **kwargs: Any) -> Any:
     return outputs
 
 
+DEFAULT_ROUTERTUNING_SUBMODULE = (
+    Path(__file__).resolve().parents[1] / "third_party" / "Router-Tuning-Mixture-of-Depths"
+)
+
+
+def resolve_router_tuning_repo(router_tuning_repo: str | Path | None = None) -> Path | None:
+    """Resolve the Router-Tuning repository path (explicit arg, env var, or submodule)."""
+    candidate = router_tuning_repo or os.environ.get("ROUTERTUNING_REPO")
+    if candidate:
+        path = Path(candidate).resolve()
+        return path if path.exists() else None
+    if DEFAULT_ROUTERTUNING_SUBMODULE.is_dir() and any(DEFAULT_ROUTERTUNING_SUBMODULE.iterdir()):
+        return DEFAULT_ROUTERTUNING_SUBMODULE
+    return None
+
+
 def apply_router_tuning_patch(
     model: nn.Module,
     *,
@@ -430,20 +427,22 @@ def apply_router_tuning_patch(
     """Apply Router-Tuning dynamic-depth patching to a decoder model.
 
     If ``router_tuning_repo`` (or the ``ROUTERTUNING_REPO`` environment variable)
-    is provided, delegates to upstream
-    ``utils.model.model_patch.apply_router_tuning_patch``. Otherwise applies
-    the minimal pure-PyTorch patch built into this module.
+    is provided and contains ``utils/model/model_patch.py``, delegates to
+    upstream ``utils.model.model_patch.apply_router_tuning_patch``. Otherwise
+    applies the minimal pure-PyTorch patch built into this module.
     """
     if getattr(model, "_router_tuning_runtime_patched", False):
         return model
 
-    repo = router_tuning_repo or os.environ.get("ROUTERTUNING_REPO")
-    if repo:
-        repo_path = str(Path(repo).resolve())
-        if repo_path not in sys.path:
-            sys.path.insert(0, repo_path)
-        upstream_mod = importlib.import_module("utils.model.model_patch")
-        return upstream_mod.apply_router_tuning_patch(model)
+    explicit_repo = router_tuning_repo or os.environ.get("ROUTERTUNING_REPO")
+    if explicit_repo:
+        repo_path = Path(explicit_repo).resolve()
+        if (repo_path / "utils" / "model" / "model_patch.py").is_file():
+            repo_str = str(repo_path)
+            if repo_str not in sys.path:
+                sys.path.insert(0, repo_str)
+            upstream_mod = importlib.import_module("utils.model.model_patch")
+            return upstream_mod.apply_router_tuning_patch(model)
 
     layers = decoder_layers(model)
     if len(layers) == 0:
@@ -663,13 +662,10 @@ def append_source_action_feature(
 
 
 class RouterTunedBackbone:
-    """High-level FPV interface over a Router-Tuning dynamic-depth causal LM.
+    """High-level interface over a Router-Tuning dynamic-depth causal LM.
 
-    Supports two workflows:
-    1. ``capture_native_trace``: record raw hidden states and exact native
-       router decisions into ``PathTraceBatch`` for training/calibration.
-    2. ``decode_with_fpv``: pure-PyTorch online decoding driven by an
-       ``FPVInferenceService`` and ``DynamicCommitController``.
+    Provides ``prefill`` and ``capture_native_trace`` for collecting raw hidden
+    states and exact native router decisions into ``PathTraceBatch`` files.
     """
 
     def __init__(
@@ -748,10 +744,6 @@ class RouterTunedBackbone:
     def device(self) -> torch.device:
         return next(self.model.parameters()).device
 
-    def _clear_route_overrides(self) -> None:
-        for _, layer in self._routed:
-            layer._fpv_route_fn = None
-
     @torch.inference_mode()
     def prefill(
         self,
@@ -760,7 +752,6 @@ class RouterTunedBackbone:
         warmup_steps: int = 8,
     ) -> tuple[Any, torch.Tensor, int]:
         """Run Native prefill and optional greedy warm-up decode steps."""
-        self._clear_route_overrides()
         ids = input_ids.to(device=self.device, dtype=torch.long)
         attn_mask = torch.ones_like(ids)
         out = self.model(input_ids=ids, attention_mask=attn_mask, use_cache=True, return_dict=True)
@@ -871,136 +862,3 @@ class RouterTunedBackbone:
         if append_source_action:
             batch = append_source_action_feature(batch, scales=source_action_scales)
         return batch
-
-    @torch.inference_mode()
-    def decode_with_fpv(
-        self,
-        input_ids: torch.Tensor,
-        service: FPVInferenceService,
-        *,
-        tau: float | None = None,
-        max_new_tokens: int = 32,
-        warmup_steps: int = 0,
-        source_action_scales: Sequence[float] | None = None,
-        eos_token_id: int | None = None,
-    ) -> dict[str, Any]:
-        """Reference pure-PyTorch greedy decode loop controlled by FPV.
-
-        Demonstrates how ``FPVInferenceService`` and ``DynamicCommitController``
-        govern a Router-Tuned backbone: committed future actions bypass
-        ``layer.router`` (and skipped attention layers bypass Q/attn/O while
-        updating K/V cache); rejected prefixes fall back cleanly to Native.
-        """
-        if input_ids.ndim != 2 or input_ids.shape[0] != 1:
-            raise ValueError("input_ids must have shape [1, seq_len]")
-        if tuple(service.route_layers) != self.route_layer_indices:
-            raise ValueError(
-                f"service route_layers {service.route_layers} do not match backbone {self.route_layer_indices}"
-            )
-        tau = service.default_tau if tau is None else tau
-        if source_action_scales is None:
-            source_action_scales = service.source_action_scales
-        in_dim = int(service.head.frm.input_dim)
-        if in_dim == self.hidden_size + 1:
-            use_source_action = True
-        elif in_dim == self.hidden_size:
-            use_source_action = False
-        else:
-            raise ValueError(
-                f"FPV input_dim={in_dim} incompatible with backbone hidden_size={self.hidden_size} "
-                f"(expected {self.hidden_size} or {self.hidden_size + 1})"
-            )
-
-        n_routes = len(self._routed)
-        if source_action_scales is not None:
-            if len(source_action_scales) != n_routes:
-                raise ValueError(f"expected {n_routes} action scales, got {len(source_action_scales)}")
-            scales = [float(v) for v in source_action_scales]
-        else:
-            scales = [1.0] * n_routes
-
-        for _, layer in self._routed:
-            if not getattr(layer, "_fpv_route_supported", False):
-                raise RuntimeError(
-                    "backbone was patched with an external patcher lacking '_fpv_route_fn' support; "
-                    "use the built-in apply_router_tuning_patch for pure-PyTorch decode_with_fpv"
-                )
-
-        past, next_token, seq_len = self.prefill(input_ids, warmup_steps=warmup_steps)
-        generated: list[int] = []
-        telemetry = {
-            "forecast_calls": 0,
-            "native_router_calls": 0,
-            "committed_future_steps": 0,
-            "active_layers": 0,
-            "skipped_layers": 0,
-        }
-
-        try:
-            for _ in range(int(max_new_tokens)):
-                token_id = int(next_token[0, 0].item())
-                generated.append(token_id)
-                if eos_token_id is not None and token_id == int(eos_token_id):
-                    break
-
-                ctrl = service.new_controller()
-
-                def _route_fn(
-                    layer: nn.Module,
-                    hidden_states: torch.Tensor,
-                    attn_inputs: torch.Tensor,
-                ) -> int | None:
-                    f = self._route_index_by_layer[layer.layer_idx]
-                    if not use_source_action and not len(ctrl.buffer) and f < n_routes - 1:
-                        service.decide_token_step(ctrl, hidden_states[0, -1], tau=tau)
-                    _, action = ctrl.consume()
-                    if action == -1:
-                        logits = layer.router(attn_inputs.mean(dim=1, keepdim=True))
-                        action = int((torch.sigmoid(logits.reshape(-1)[-1]) >= layer.threshold).item())
-                        telemetry["native_router_calls"] += 1
-                    else:
-                        telemetry["committed_future_steps"] += 1
-
-                    # The last committed action can seed the next call, just like a native action.
-                    # The controller has already consumed f, so enqueue future positions only.
-                    if use_source_action and not len(ctrl.buffer) and f < n_routes - 1:
-                        h = hidden_states[0, -1]
-                        bit = h.new_tensor([(2 * action - 1) * scales[f]])
-                        pred = service.predict_frontier(torch.cat((h, bit)), f, tau)
-                        ctrl.decide(pred["actions"][0, 1:], pred["prefix_risk"][0, 1:], tau)
-
-                    if action == 1:
-                        telemetry["active_layers"] += 1
-                    else:
-                        telemetry["skipped_layers"] += 1
-                    return action
-
-                for _, layer in self._routed:
-                    layer._fpv_route_fn = _route_fn
-
-                seq_len += 1
-                step_mask = torch.ones((1, seq_len), device=self.device, dtype=torch.long)
-                out = self.model(
-                    input_ids=next_token,
-                    attention_mask=step_mask,
-                    past_key_values=past,
-                    use_cache=True,
-                    return_dict=True,
-                )
-                telemetry["forecast_calls"] += ctrl.forecast_calls
-                past = out.past_key_values
-                next_token = out.logits[:, -1].argmax(dim=-1, keepdim=True)
-                del out
-        finally:
-            self._clear_route_overrides()
-
-        text = None
-        if self.tokenizer is not None:
-            text = self.tokenizer.decode(generated, skip_special_tokens=True)
-
-        return {
-            "generated_ids": generated,
-            "generated_text": text,
-            "steps": len(generated),
-            **telemetry,
-        }

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Collect Native suffix-path traces from a Router-Tuned backbone.
 
-Produces ``PathTraceBatch`` ``.pt`` files ready for ``train_forecast.py`` and
-``train_joint.py``.
+Produces ``PathTraceBatch`` ``.pt`` files ready for ``train/init_forecast.py`` and
+``train/train.py``.
 
 Example:
-    python collect_traces.py \
+    python datasets/collect_traces.py \
         --base-model Qwen/Qwen3-0.6B-Base \
         --router-checkpoint path/to/router_ckpt \
         --prompts datasets/prepared/splits.json \
-        --splits train,risk_native,val,calibration,test \
+        --splits train,risk_native,val \
         --output-dir traces/qwen3-0p6b-base
 """
 
@@ -17,14 +17,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from datasets.prepare_splits import load_prompt_split, tokenize_to_context
-from fpv import (
+from datasets.trace import concat_traces
+from models.backbone import (
     RouterTunedBackbone,
     append_source_action_feature,
     compute_action_scales,
-    concat_traces,
 )
 
 

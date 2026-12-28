@@ -1,4 +1,4 @@
-"""Shared Forecast and Verify for the joint FPV study (Appendices A and F)."""
+"""Shared Forecast and Verify model for Joint FPV (Appendices A and F)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .models import ParallelPathTransformer, choose_prefix_length
+from .forecast import ParallelPathTransformer, choose_prefix_length
 
 BRANCHES = ("head", "tail")
 FORMAT = "joint_fpv_six_v1"
@@ -18,6 +18,46 @@ def forecast_from_config(config):
     config = dict(config)
     config.pop("architecture_variant", None)
     return ParallelPathTransformer(**config)
+
+
+def fit_temperatures(
+    logits: torch.Tensor,
+    native_actions: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> list[float]:
+    """Fit 3-band inverse temperatures by convex BCE minimization.
+
+    Uses three horizon bands matching the paper: ``d == 1``, ``2 <= d <= 3``,
+    and ``d >= 4``, weighted by ``1/d``. Index 0 (known source action) keeps
+    temperature ``1.0``.
+    """
+    logits_cpu = logits.detach().cpu()
+    actions_cpu = native_actions.detach().cpu()
+    mask_cpu = valid_mask.detach().cpu().bool()
+
+    horizon = logits_cpu.size(1)
+    depth = torch.arange(horizon)
+    temps = torch.ones(horizon, dtype=torch.float32)
+
+    for band in (depth == 1, (depth >= 2) & (depth <= 3), depth >= 4):
+        idx = mask_cpu & band
+        if not idx.any():
+            continue
+        z = logits_cpu[idx].double()
+        y = actions_cpu[idx].double()
+        w = 1.0 / depth.expand_as(logits_cpu)[idx].double()
+        if not z.numel() or not z.abs().any():
+            continue
+        low, high = 0.5, 2.0
+        for _ in range(32):
+            mid = 0.5 * (low + high)
+            grad = (w * z * (torch.sigmoid(mid * z) - y)).sum()
+            if grad > 0:
+                high = mid
+            else:
+                low = mid
+        temps[band] = 2.0 / (low + high)
+    return temps.tolist()
 
 
 class JointBranch(nn.Module):
@@ -124,3 +164,8 @@ def select(net, config, source, routes, remaining, frontier, budget):
     tau = config["thresholds"][str(budget)]
     logits, scores, valid = net.predict(source, routes, remaining)
     return (logits >= 0) & valid, scores, choose_prefix_length(scores, valid, tau)
+
+
+FPVBranch = JointBranch
+FPVModel = JointFPV
+load_checkpoint = load_joint

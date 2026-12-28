@@ -1,0 +1,3 @@
+[submodule "third_party/Router-Tuning-Mixture-of-Depths"]
+	path = third_party/Router-Tuning-Mixture-of-Depths
+	url = https://github.com/CASE-Lab-UMD/Router-Tuning-Mixture-of-Depths.git

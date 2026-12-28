@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Train Head and/or Tail Forecast branches for Forecast-Path Verification (FPV).
+"""Initialize Head and/or Tail Forecast branches before joint FPV training.
 
-Initial training before joint fine-tuning (Appendix A, Eqs. 5 and 6):
+Implements Appendix A Eqs. (5) and (6):
   - Head Forecast: position-weighted BCE (w_0 = 0.15, w_j = 1/j for j >= 1)
   - Tail Forecast: 0.75 * weighted BCE + 0.25 * Head-to-Tail soft-logit KD
-  - Optional dropout masks hidden features while keeping the known action.
+  - Optional dropout masks hidden features while keeping the known action bit.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import math
 import random
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -19,9 +20,12 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from fpv.calibration import fit_temperatures
-from fpv.models import ParallelPathTransformer, build_forecast, mask_hidden_features
-from fpv.trace import PathTraceBatch
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from datasets.trace import PathTraceBatch
+from models.forecast import ParallelPathTransformer, build_forecast, mask_hidden_features
 
 
 def seed_everything(seed: int) -> None:
@@ -65,13 +69,12 @@ def predict_forecast_logits(
     return torch.cat(chunks, dim=0)
 
 
-def train_forecast_branch(
+def init_forecast_branch(
     train_trace: PathTraceBatch,
     val_trace: PathTraceBatch,
     *,
     branch: str = "head",
     teacher_model: ParallelPathTransformer | None = None,
-    cal_trace: PathTraceBatch | None = None,
     epochs: int = 40,
     batch_size: int = 512,
     lr: float = 1e-4,
@@ -87,7 +90,7 @@ def train_forecast_branch(
     bf16: bool = True,
     verbose: bool = True,
 ) -> tuple[ParallelPathTransformer, dict[str, Any]]:
-    """Train one Forecast branch (``'head'`` or ``'tail'``) and return ``(model, payload)``."""
+    """Train one initial Forecast branch (``'head'`` or ``'tail'``)."""
     dev = torch.device(device)
     if dev.type == "cpu":
         bf16 = False
@@ -187,11 +190,6 @@ def train_forecast_branch(
     model.load_state_dict(best_state)
     model.eval()
 
-    temperatures = None
-    if cal_trace is not None:
-        cal_logits = predict_forecast_logits(model, cal_trace, dev, batch_size=batch_size, bf16=bf16)
-        temperatures = fit_temperatures(cal_logits, cal_trace.native_actions, cal_trace.valid_mask)
-
     model_config = dict(
         input_dim=input_dim,
         num_route_layers=num_routes,
@@ -208,7 +206,6 @@ def train_forecast_branch(
         state_dict=best_state,
         model_config=model_config,
         route_layers=list(train_trace.route_layers),
-        temperatures=temperatures,
         selected_epoch=best_epoch,
         best_val_bce=best_bce,
         history=history,
@@ -220,7 +217,6 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--train-trace", type=Path, required=True, help="Path to training PathTraceBatch .pt")
     ap.add_argument("--val-trace", type=Path, required=True, help="Path to validation PathTraceBatch .pt")
-    ap.add_argument("--cal-trace", type=Path, default=None, help="Optional native trace .pt for temperature fitting")
     ap.add_argument("--output-dir", type=Path, required=True, help="Directory to save forecast checkpoints")
     ap.add_argument("--branch", choices=("head", "tail", "both"), default="both")
     ap.add_argument("--head-checkpoint", type=Path, default=None, help="Teacher Head checkpoint for --branch tail")
@@ -244,10 +240,8 @@ def main() -> None:
     args = parse_args()
     train_trace = PathTraceBatch.load(args.train_trace)
     val_trace = PathTraceBatch.load(args.val_trace)
-    cal_trace = PathTraceBatch.load(args.cal_trace) if args.cal_trace is not None else None
     args.output_dir.mkdir(parents=True, exist_ok=True)
     common = dict(
-        cal_trace=cal_trace,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
@@ -265,7 +259,7 @@ def main() -> None:
 
     head_model = None
     if args.branch in ("head", "both"):
-        head_model, head_payload = train_forecast_branch(train_trace, val_trace, branch="head", **common)
+        head_model, head_payload = init_forecast_branch(train_trace, val_trace, branch="head", **common)
         out = args.output_dir / "head_forecast.pt"
         torch.save(head_payload, out)
         print(f"Saved {out} (best ep={head_payload['selected_epoch']}, val_bce={head_payload['best_val_bce']:.5f})")
@@ -276,7 +270,7 @@ def main() -> None:
             head_model = ParallelPathTransformer(**ckpt["model_config"])
             head_model.load_state_dict(ckpt["state_dict"])
             head_model = head_model.to(torch.device(args.device)).eval()
-        _, tail_payload = train_forecast_branch(
+        _, tail_payload = init_forecast_branch(
             train_trace, val_trace, branch="tail", teacher_model=head_model, **common
         )
         out = args.output_dir / "tail_forecast.pt"
