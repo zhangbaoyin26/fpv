@@ -4,19 +4,18 @@ PyTorch reference for *FPV: Accelerating Dynamic-Depth Language Models via Risk-
 
 At each routed layer, FPV uses the current hidden state and the known routing action to predict the remaining actions of the same token. Verify scores each future prefix. The controller takes the longest prefix below the calibrated threshold, reuses its last action at the next frontier, and calls the native router when no prefix qualifies.
 
-**Joint FPV** is the main training and evaluation path here. It implements Appendix A's joint objective, Figure 13 and the fixed-trajectory analysis in Appendix F. The original decoding experiments used separate Verify networks with frozen Forecast. Their training and loading interfaces remain available through `train_verify.py` and `FPVInferenceService.from_checkpoints`. The greedy decoder here uses PyTorch. The paper's latency measurements used additional optimized kernels and a benchmarking harness.
+**Joint FPV** is the main training and evaluation path here. It implements Appendix A's joint objective, Figure 13 and the fixed-trajectory analysis in Appendix F. The greedy decoder here uses PyTorch. The paper's latency measurements used additional optimized kernels and a benchmarking harness.
 
 ## Quick check
 
-Run commands from this directory with Python 3.10 or later. The offline smoke test uses a small mock backbone, synthetic prompts and CPU execution. It runs both training stages, calibration, held-out evaluation and greedy decoding. Small datasets may support only a subset of the 20 budgets.
+Run commands from this directory with Python 3.10 or later.
 
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
-OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python smoke_joint.py
 ```
 
-For the separate Verify interface, run `python smoke_demo.py`. The six-backbone integration checks used Python 3.12, PyTorch 2.12.1, Transformers 5.0.0rc0 and NumPy 2.3.5. Choose a Transformers build with support for your backbone.
+The six-backbone integration checks used Python 3.12, PyTorch 2.12.1, Transformers 5.0.0rc0 and NumPy 2.3.5. Choose a Transformers build with support for your backbone.
 
 ## Recompute the paper statistics on CPU
 

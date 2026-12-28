@@ -2,7 +2,7 @@
 
 ## FPV Implementation
 
-This project includes the FPV models and inference service in `fpv/`, data preparation and trace collection, the Forecast, joint FPV and separate Verify training scripts, the evaluation scripts and tests.
+This project includes the FPV models and inference service in `fpv/`, data preparation and trace collection, the Forecast and joint FPV training scripts, the evaluation scripts and tests.
 
 ## Upstream Router-Tuning
 
